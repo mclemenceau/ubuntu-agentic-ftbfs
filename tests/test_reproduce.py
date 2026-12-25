@@ -347,6 +347,55 @@ def test_stalled_build_leaves_nothing_behind(tmp_path, monkeypatch,
     assert not (var / "tmp.sbuild.AbC123xyZ0").exists()
 
 
+# sbuild creates and chowns its unshare chroot before it prints the
+# "Unpacking" line; killed before that, the log does not name the
+# directory yet.
+NO_UNPACK_SBUILD = r"""#!/bin/sh
+if [ -n "$SBUILD_CONFIG" ]; then
+  template=$(sed -n "s/^\$unshare_tmpdir_template = '\(.*\)';\$/\1/p" \
+    "$SBUILD_CONFIG" | tail -n 1)
+  chroot="${template%XXXXXXXXXX}AbC123xyZ0"
+else
+  chroot="$CHROOT_PARENT/tmp.sbuild.AbC123xyZ0"
+fi
+mkdir -p "$chroot"
+setsid sh -c 'trap "" TERM; echo $$ > "$0/child.pid"; exec sleep 300' \
+  "$CHROOT_PARENT" &
+child=$!
+trap '' TERM
+echo "building" > p_1_amd64.build
+wait $child
+"""
+
+
+@pytest.mark.skipif(not shutil.which("setsid"), reason="needs setsid")
+def test_kill_before_unpacking_leaves_no_chroot_dir(tmp_path, monkeypatch):
+    """An empty chroot directory left by a kill before the Unpacking
+    line is still removed, because it lives in this build's private
+    temp directory."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    exe = bindir / "sbuild"
+    exe.write_text(NO_UNPACK_SBUILD)
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    var = tmp_path / "var"
+    var.mkdir()
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    monkeypatch.setenv("PATH", f"{bindir}:{shutil.os.environ['PATH']}")
+    monkeypatch.setenv("CHROOT_PARENT", str(var))
+    monkeypatch.setenv("TMPDIR", str(tmp))
+    monkeypatch.delenv("SBUILD_CONFIG", raising=False)
+    monkeypatch.setattr(local, "POLL_S", 0.1)
+    monkeypatch.setattr(local, "GRACE_S", 1)
+    b = local.build(tmp_path / "p_1.dsc", "amd64", "d", tmp_path / "b",
+                    timeout=60, idle_timeout=1)
+    assert b.stalled and not b.ok
+    child = int((var / "child.pid").read_text())
+    assert not _alive(child)
+    assert not list(tmp_path.rglob("tmp.sbuild.*"))
+
+
 def test_remove_chroot_takes_only_sbuild_unpack_line(tmp_path):
     chroot = tmp_path / "tmp.sbuild.AbC123xyZ0"
     chroot.mkdir()

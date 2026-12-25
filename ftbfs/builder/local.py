@@ -14,6 +14,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -140,10 +141,22 @@ def stop(proc: subprocess.Popen, grace: float) -> None:
     proc.wait()
 
 
+def _remove_tree(path: Path) -> None:
+    """Remove a tree, through a user namespace if subordinate uids own
+    files in it (as sbuild's unshare chroot does)."""
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        pass
+    except PermissionError:
+        subprocess.run(["unshare", "--map-auto", "--map-root-user",
+                        "rm", "-rf", "--", str(path)],
+                       capture_output=True, timeout=600)
+
+
 def remove_chroot(build_dir: Path) -> Path | None:
     """Remove the unshare chroot a killed sbuild left behind, named in
-    its log; return it if it was there. Its files belong to subordinate
-    uids, so rm runs as root of a user namespace mapping them."""
+    its log; return it if it was there."""
     for log in sorted(build_dir.glob("*.build")):
         if log.is_symlink():
             continue
@@ -154,14 +167,49 @@ def remove_chroot(build_dir: Path) -> Path | None:
         chroot = Path(m.group(1)) if m else None
         if chroot is None or chroot.is_symlink() or not chroot.is_dir():
             continue
-        try:
-            shutil.rmtree(chroot)
-        except PermissionError:
-            subprocess.run(["unshare", "--map-auto", "--map-root-user",
-                            "rm", "-rf", "--", str(chroot)],
-                           capture_output=True, timeout=600)
+        _remove_tree(chroot)
         return chroot
     return None
+
+
+def _temp_parent(env: dict[str, str]) -> Path:
+    """Where to put this build's chroot directory: `$TMPDIR` if set,
+    else /var/tmp when writable (on disk; /tmp is a tmpfs on newer
+    Ubuntu and Debian), else /tmp."""
+    for candidate in (env.get("TMPDIR"), "/var/tmp", "/tmp"):
+        if not candidate:
+            continue
+        path = Path(candidate)
+        if path.is_dir() and os.access(path, os.W_OK | os.X_OK):
+            return path
+    return Path(env.get("TMPDIR") or "/tmp")
+
+
+def _sbuild_env(build_dir: Path, env: dict[str, str]) -> Path:
+    """Give this build a private directory for sbuild's unshare chroot
+    and return it. sbuild creates and chowns that chroot before it
+    prints its "Unpacking" line, so a kill before then leaves a
+    directory its log does not name. In a private directory it belongs
+    to this build and is removed as a whole. SBUILD_CONFIG is read
+    after the user's config and overrides only the template."""
+    temp = Path(tempfile.mkdtemp(prefix="ftbfs-sbuild-",
+                                 dir=_temp_parent(env))).resolve()
+    temp.chmod(0o755)
+    conf = temp / "sbuild.conf"
+    text = ""
+    if original := env.get("SBUILD_CONFIG"):
+        path = Path(original)
+        if not path.is_absolute():
+            path = build_dir / path
+        with suppress(OSError):
+            text = path.read_text()
+            if text and not text.endswith("\n"):
+                text += "\n"
+    template = str(temp / "tmp.sbuild.XXXXXXXXXX")
+    quoted = template.replace("\\", "\\\\").replace("'", "\\'")
+    conf.write_text(f"{text}$unshare_tmpdir_template = '{quoted}';\n")
+    env["SBUILD_CONFIG"] = str(conf)
+    return temp
 
 
 def check_chroot(build_dir: Path, log: Path | None) -> None:
@@ -252,11 +300,22 @@ def build(dsc: Path, arch: str, dist: str, build_dir: Path,
           extra_repos: list[str] | None = None, parallel: int = 8,
           timeout: int = 4 * 3600,
           idle_timeout: int = IDLE_TIMEOUT) -> BuildResult:
-    """sbuild the .dsc on this machine (see supervise() for timeouts)."""
+    """sbuild the .dsc on this machine (see supervise() for timeouts).
+    Its chroot lives in a private temp directory, removed even when a
+    kill comes before sbuild names it in the log."""
     cmd = sbuild_command(dsc, arch, dist, extra_repos or [])
     env = {**os.environ, "DEB_BUILD_OPTIONS": f"parallel={parallel}"}
-    run = supervise(cmd, build_dir, env, timeout, idle_timeout,
-                    on_kill=lambda: remove_chroot(build_dir))
+    temp = _sbuild_env(build_dir, env)
+
+    def cleanup() -> None:
+        remove_chroot(build_dir)
+        _remove_tree(temp)
+
+    try:
+        run = supervise(cmd, build_dir, env, timeout, idle_timeout,
+                        on_kill=cleanup)
+    finally:
+        _remove_tree(temp)
     logs = sorted(p for p in build_dir.glob("*.build") if not p.is_symlink())
     for p in build_dir.iterdir():
         if p.suffix in ARTIFACT_SUFFIXES:
