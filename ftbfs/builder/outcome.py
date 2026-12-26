@@ -15,6 +15,15 @@ BUILT = "built"  # builds fine now: flaky, or fixed by newer deps
 INFRA = "infra-error"  # the builder itself failed (no verdict)
 
 
+def _for_comparison(excerpt: dict) -> dict:
+    # When sbuild also fails to explain a dependency installation
+    # failure, its summary names the second step. Keep the reported
+    # stage in the result, but compare both logs as dependency failures.
+    if excerpt.get("fail_stage") == "explain-bd-uninstallable":
+        return dict(excerpt, fail_stage="install-deps")
+    return excerpt
+
+
 def judge(ok: bool, excerpt: Excerpt | None, original: dict,
           rules: RuleSet, source: str) -> tuple[str, dict]:
     """Return (outcome, details). `original` is the excerpt stage data
@@ -23,9 +32,9 @@ def judge(ok: bool, excerpt: Excerpt | None, original: dict,
         return BUILT, {}
     if excerpt is None or excerpt.fail_stage in (None, "", "?"):
         return INFRA, {"reason": "no usable build log"}
-    ex = excerpt.to_dict()
+    ex = _for_comparison(excerpt.to_dict())
     new = rules.classify(ex, source)
-    old = rules.classify(original, source)
+    old = rules.classify(_for_comparison(original), source)
     details = {
         "signature": excerpt.signature,
         "original_signature": original.get("signature"),
@@ -35,7 +44,7 @@ def judge(ok: bool, excerpt: Excerpt | None, original: dict,
         "cluster_id": new.cluster_id,
         "original_cluster_id": old.cluster_id,
     }
-    if excerpt.fail_stage not in ("build", "install-deps"):
+    if ex["fail_stage"] not in ("build", "install-deps"):
         # e.g. fetch-src, unpack, chroot setup: not the package's fault
         return INFRA, {**details, "reason": f"failed at {excerpt.fail_stage}"}
     if excerpt.signature == original.get("signature"):

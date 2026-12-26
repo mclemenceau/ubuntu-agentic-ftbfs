@@ -119,6 +119,46 @@ def test_local_different_failure(env):
     assert result(db, item["id"])[1]["outcome"] == outcome.DIFFERENT
 
 
+ROUNDCUBE_LOG = """\
++---------------------------------------------------+
+| Install package build dependencies    Thu, 24 Sep |
++---------------------------------------------------+
+Setting up roundcube-core (1.6.11+dfsg-1) ...
+dbconfig-common: roundcube configure: noninteractive fail.
+dpkg: error processing package roundcube-core (--configure):
+ old roundcube-core package postinst maintainer script subprocess
+ failed with exit status 10
++---------------------------------------------------+
+| Summary                               Thu, 24 Sep |
++---------------------------------------------------+
+Fail-Stage: explain-bd-uninstallable
+Status: failed
+"""
+
+
+def test_dependency_explanation_failure_is_not_retried(env):
+    db, item, tmp, original = env
+    (tmp / "lp.build").write_text(ROUNDCUBE_LOG)
+    totals = run_repro(db, [item], tmp, {item["id"]: original})
+    assert totals["reproduce"] == {"ok": 1}
+    _, data = result(db, item["id"])
+    assert data["outcome"] == outcome.DIFFERENT
+    assert data["fail_stage"] == "explain-bd-uninstallable"
+    assert data["cluster_id"].startswith("dependency-unsatisfiable:")
+
+
+def test_dependency_explanation_matches_install_deps_in_either_log():
+    rules = RuleSet.load(ROOT / "rules.toml")
+    failed = extract(ROUNDCUBE_LOG)
+    deps = extract(ROUNDCUBE_LOG.replace("explain-bd-uninstallable",
+                                         "install-deps"))
+    for old, new in ((failed, deps), (deps, failed)):
+        original = dict(old.to_dict(), signature="other")
+        verdict, _ = outcome.judge(False, new, original, rules, "p")
+        assert verdict == outcome.SIMILAR
+        assert original["fail_stage"] == old.fail_stage
+
+
 def test_local_same_class_other_signature_is_similar(env):
     db, item, tmp, ex = env
     # same fortify class, different normalized text
